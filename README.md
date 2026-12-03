@@ -1,6 +1,6 @@
-# claude-envs
+# cenv
 
-`cenv` gives Claude Code conda-style environments: named sets of skills, instructions and folders that you switch between with one command.
+Conda-style environments for Claude Code: named sets of skills, instructions and folders that you switch between with one command.
 
 ```sh
 cenv activate research        # Claude Code with only your research skills and folders
@@ -33,11 +33,28 @@ Claude Code loads skills and `CLAUDE.md` from the folder a session starts in. Sk
 
 Nothing is wrapped or patched: `claude` keeps working as before.
 
+## cenv and Claude Code plugins
+
+Claude Code plugins also package skills (along with commands, agents, hooks and MCP servers), and a project can turn plugins on in its `.claude/settings.json`. If all you need is "these skills in this repo", plugins may be enough.
+
+`cenv` covers a different case: work that spans several repos, or skills you want to reuse across unrelated projects without installing them globally.
+
+| | Plugins | cenv |
+|---|---|---|
+| Unit | A package you install from a marketplace | A named environment you create locally |
+| Scope | Turned on per project or per user | Whatever you `activate`, independent of any repo |
+| Bundles | Skills, commands, agents, hooks, MCP servers | Skills, a `CLAUDE.md`, a set of folders, and its own memory and history |
+| Folders | The repo you're in | Any number of repos, attached with `--add-dir` |
+| Switching | Edit settings, or reinstall | `cenv activate <env>` |
+| Changes to your repos | Adds or edits `.claude/settings.json` | None: everything lives in `~/claude-envs` |
+
+They work together: a skill in the cenv library can be the same folder you publish in a plugin, and plugins you have turned on stay on inside a cenv environment.
+
 ## Install
 
 ```sh
-git clone https://github.com/NipunaMadhushan/claude-envs.git
-cd claude-envs
+git clone https://github.com/NipunaMadhushan/cenv.git
+cd cenv
 ./install.sh            # installs cenv to ~/.local/bin (PREFIX=/usr/local for /usr/local/bin)
 cenv init               # creates ~/claude-envs
 ```

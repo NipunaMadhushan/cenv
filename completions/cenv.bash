@@ -1,5 +1,5 @@
 # Bash completion for cenv. Source it from ~/.bashrc:
-#   source /path/to/claude-envs/completions/cenv.bash
+#   source /path/to/cenv/completions/cenv.bash
 # zsh users can load it with: autoload -U +X bashcompinit && bashcompinit && source .../cenv.bash
 
 # shellcheck disable=SC2207,SC2012  # compgen output is split on purpose; names are a-z0-9-
