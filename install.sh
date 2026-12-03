@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 NipunaMadhushan
+# SPDX-License-Identifier: Apache-2.0
 # Installs cenv into a bin folder on your PATH.
 #   ./install.sh                 installs to ~/.local/bin
 #   PREFIX=/usr/local ./install.sh   installs to /usr/local/bin

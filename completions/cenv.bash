@@ -1,3 +1,5 @@
+# Copyright 2026 NipunaMadhushan
+# SPDX-License-Identifier: Apache-2.0
 # Bash completion for cenv. Source it from ~/.bashrc:
 #   source /path/to/cenv/completions/cenv.bash
 # zsh users can load it with: autoload -U +X bashcompinit && bashcompinit && source .../cenv.bash

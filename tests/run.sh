@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 NipunaMadhushan
+# SPDX-License-Identifier: Apache-2.0
 # Tests for cenv. No dependencies: runs against a temporary root with a stub claude.
 set -uo pipefail
 
