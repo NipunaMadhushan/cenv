@@ -52,14 +52,25 @@ They work together: a skill in the cenv library can be the same folder you publi
 
 ## Install
 
+With Homebrew (macOS and Linux):
+
+```sh
+brew install nipunamadhushan/tap/cenv
+cenv init               # creates ~/claude-envs
+```
+
+Homebrew also installs bash completion.
+
+From source:
+
 ```sh
 git clone https://github.com/NipunaMadhushan/cenv.git
 cd cenv
 ./install.sh            # installs cenv to ~/.local/bin (PREFIX=/usr/local for /usr/local/bin)
-cenv init               # creates ~/claude-envs
+cenv init
 ```
 
-Optional bash completion: `source completions/cenv.bash` in `~/.bashrc`.
+Optional bash completion from source: `source completions/cenv.bash` in `~/.bashrc`.
 
 ## Quick start
 
