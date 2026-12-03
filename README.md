@@ -72,6 +72,12 @@ cenv init
 
 Optional bash completion from source: `source completions/cenv.bash` in `~/.bashrc`.
 
+### Troubleshooting the install
+
+- **`Error: Your Command Line Tools are too outdated.`** Homebrew refuses every install, not only cenv, when the Xcode Command Line Tools are older than macOS. Update them in System Settings → General → Software Update, then run `brew install` again.
+- **`cenv` still runs an old copy.** Check `which cenv`. If it isn't Homebrew's (`$(brew --prefix)/bin/cenv`), remove the other folder from your `PATH` or uninstall that copy.
+- **Homebrew asks you to trust the tap.** Recent Homebrew versions can require trust for third-party taps. Trust only this formula with `brew trust --formula nipunamadhushan/tap/cenv`.
+
 ## Quick start
 
 ```sh
@@ -141,7 +147,21 @@ Don't put secrets in skills, and be careful what you upload: skill files are rea
 shellcheck bin/cenv tests/run.sh install.sh
 ```
 
-`cenv` targets bash 3.2 (the macOS default) and later.
+`cenv` targets bash 3.2 (the macOS default) and later. CI runs shellcheck and the tests on Linux and macOS.
+
+### Releasing
+
+1. Bump `CENV_VERSION` in `bin/cenv` and the version check in `tests/run.sh`, and add the release to `CHANGELOG.md`.
+2. Commit, then tag and publish:
+   ```sh
+   git tag -a vX.Y.Z -m "cenv X.Y.Z" && git push origin vX.Y.Z
+   gh release create vX.Y.Z --title "cenv X.Y.Z" --notes "..."
+   ```
+3. Get the tarball checksum:
+   ```sh
+   curl -sL https://github.com/NipunaMadhushan/cenv/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256
+   ```
+4. In [homebrew-tap](https://github.com/NipunaMadhushan/homebrew-tap), update `url` and `sha256` in `Formula/cenv.rb` and push. The tap's CI installs the formula on macOS and Linux and runs `brew test` and `brew audit --strict --online`.
 
 ## License
 
