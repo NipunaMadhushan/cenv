@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# cenv: conda-style environments for Claude Code.
+#
+# An environment is a folder, $CENV_ROOT/envs/<name>/, holding:
+#   CLAUDE.md        instructions loaded by every session in the environment
+#   folders.txt      extra folders to attach, one absolute path per line
+#   .claude/skills/  links to skills in the shared library, $CENV_ROOT/skills/
+#
+# Claude Code loads project skills and CLAUDE.md from the folder a session starts
+# in, so starting in the env folder gives the session exactly that env's skills.
+# Works with bash 3.2 (macOS default): no associative arrays, no mapfile.
+
+set -euo pipefail
+
+CENV_VERSION="0.1.0"
+ROOT="${CENV_ROOT:-$HOME/claude-envs}"
+ENVS="$ROOT/envs"
+SKILLS="$ROOT/skills"
+DIST="$ROOT/dist"
+CLAUDE_BIN="${CENV_CLAUDE_BIN:-claude}"
+
+die() { echo "cenv: $*" >&2; exit 1; }
+warn() { echo "cenv: $*" >&2; }
+tilde() { case "$1" in "$HOME"*) echo "~${1#"$HOME"}" ;; *) echo "$1" ;; esac; }
+
+# Names become folder names and Claude Code skill names: keep them simple.
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; }
+need_name() { valid_name "$1" || die "invalid name '$1' (use a-z, 0-9 and '-', max 64 chars)"; }
+
+need_root() { [ -d "$ENVS" ] && [ -d "$SKILLS" ] || die "no environments root at $(tilde "$ROOT") (run: cenv init)"; }
+env_dir() { need_root; [ -d "$ENVS/$1" ] || die "no environment '$1' (see: cenv list)"; echo "$ENVS/$1"; }
+skill_dir() { need_root; [ -f "$SKILLS/$1/SKILL.md" ] || die "no skill '$1' in $(tilde "$SKILLS") (see: cenv skills)"; echo "$SKILLS/$1"; }
+
+abs_path() {
+  local p="${1/#\~/$HOME}"
+  [ -d "$p" ] || return 1
+  (cd "$p" && pwd -P)
+}
+
+# Prints the folders of an env, skipping blank lines and comments.
+env_folders() {
+  local f="$1/folders.txt"
+  [ -f "$f" ] || return 0
+  grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' "$f" || true
+}
+
+env_skills() {
+  local d="$1/.claude/skills" s
+  [ -d "$d" ] || return 0
+  for s in "$d"/*; do [ -e "$s" ] || [ -L "$s" ] && basename "$s"; done
+}
+
+write_env_claude_md() {
+  cat > "$1/CLAUDE.md" <<EOF
+# Environment: $2
+
+Describe what this environment is for. Claude Code reads this file in every session started here.
+
+- Skills: see \`.claude/skills/\` (\`cenv show $2\`).
+- Folders: listed in \`folders.txt\`.
+EOF
+}
+
+usage() {
+  cat <<EOF
+cenv $CENV_VERSION: conda-style environments for Claude Code
+
+Usage: cenv <command> [args]
+
+Environments
+  init                          create the root ($(tilde "$ROOT"))
+  list                          environments with their skills and folders
+  show <env>                    one environment in detail
+  create <env> [-s skill]... [-f folder]...
+                                new environment, optionally with skills and folders
+  remove <env> [-y]             delete an environment (skills and folders are untouched)
+  activate <env> [claude args]  start Claude Code in <env>, e.g. cenv activate api --continue
+  path <env>                    print the env folder (for the desktop app)
+  edit <env>                    open the env's CLAUDE.md in \$EDITOR
+
+Folders
+  add-folder <env> <path>       attach a folder
+  rm-folder <env> <path>        detach a folder
+
+Skills
+  skills                        skills in the library
+  import <path> [--link]        copy (or link) a skill folder into the library
+  add-skill <env> <skill>       attach a library skill to an env
+  rm-skill <env> <skill>        detach a skill from an env
+  zip <skill>                   build an upload zip in $(tilde "$DIST")/
+
+Other
+  doctor                        check skills, links and folders
+  version                       print the version
+
+Environment variables
+  CENV_ROOT        root folder (default: ~/claude-envs)
+  CENV_CLAUDE_BIN  Claude Code command (default: claude)
+EOF
+}
+
+cmd_init() {
+  mkdir -p "$ENVS" "$SKILLS" "$DIST"
+  echo "initialised $(tilde "$ROOT")"
+}
+
+cmd_list() {
+  need_root
+  local d n found=0
+  for d in "$ENVS"/*/; do
+    [ -d "$d" ] || continue
+    found=1
+    n=$(basename "$d")
+    echo "$n"
+    echo "  skills:  $(env_skills "$d" | tr '\n' ' ' | sed 's/ $//')"
+    env_folders "$d" | while IFS= read -r f; do echo "  folder:  $(tilde "$f")"; done
+  done
+  [ "$found" -eq 1 ] || echo "no environments yet (try: cenv create <env>)"
+}
+
+cmd_show() {
+  [ $# -eq 1 ] || die "usage: cenv show <env>"
+  local d s f
+  d=$(env_dir "$1")
+  echo "environment: $1"
+  echo "path:        $(tilde "$d")"
+  echo "skills:"
+  env_skills "$d" | while IFS= read -r s; do
+    if [ -f "$d/.claude/skills/$s/SKILL.md" ]; then echo "  $s"; else echo "  $s  (broken link)"; fi
+  done
+  echo "folders:"
+  env_folders "$d" | while IFS= read -r f; do
+    if [ -d "$f" ]; then echo "  $(tilde "$f")"; else echo "  $(tilde "$f")  (missing)"; fi
+  done
+}
+
+cmd_create() {
+  [ $# -ge 1 ] || die "usage: cenv create <env> [-s skill]... [-f folder]..."
+  local name="$1"; shift
+  need_name "$name"; need_root
+  [ -e "$ENVS/$name" ] && die "environment '$name' already exists"
+  local skills=() folders=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -s|--skill) [ $# -ge 2 ] || die "$1 needs a value"; skill_dir "$2" >/dev/null; skills+=("$2"); shift 2 ;;
+      -f|--folder) [ $# -ge 2 ] || die "$1 needs a value"; folders+=("$(abs_path "$2" || die "no folder $2")"); shift 2 ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+  local d="$ENVS/$name" s f
+  mkdir -p "$d/.claude/skills"
+  : > "$d/folders.txt"
+  write_env_claude_md "$d" "$name"
+  for s in ${skills[@]+"${skills[@]}"}; do ln -s "$SKILLS/$s" "$d/.claude/skills/$s"; done
+  for f in ${folders[@]+"${folders[@]}"}; do echo "$f" >> "$d/folders.txt"; done
+  echo "created $(tilde "$d")"
+}
+
+cmd_remove() {
+  [ $# -ge 1 ] || die "usage: cenv remove <env> [-y]"
+  local d answer
+  d=$(env_dir "$1")
+  if [ "${2:-}" != "-y" ]; then
+    read -r -p "Delete environment '$1' ($(tilde "$d"))? [y/N] " answer
+    [ "$answer" = "y" ] || [ "$answer" = "Y" ] || { echo "kept $1"; return 0; }
+  fi
+  rm -rf "$d"
+  echo "removed $1"
+}
+
+cmd_activate() {
+  [ $# -ge 1 ] || die "usage: cenv activate <env> [claude args]"
+  local d f args=()
+  d=$(env_dir "$1"); shift
+  while IFS= read -r f; do
+    if [ -d "$f" ]; then args+=(--add-dir "$f"); else warn "skipping missing folder $(tilde "$f")"; fi
+  done < <(env_folders "$d")
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || die "'$CLAUDE_BIN' not found (install Claude Code or set CENV_CLAUDE_BIN)"
+  cd "$d"
+  exec "$CLAUDE_BIN" ${args[@]+"${args[@]}"} "$@"
+}
+
+cmd_path() {
+  [ $# -eq 1 ] || die "usage: cenv path <env>"
+  env_dir "$1"
+}
+
+cmd_edit() {
+  [ $# -eq 1 ] || die "usage: cenv edit <env>"
+  local d
+  d=$(env_dir "$1")
+  "${EDITOR:-vi}" "$d/CLAUDE.md"
+}
+
+cmd_add_folder() {
+  [ $# -eq 2 ] || die "usage: cenv add-folder <env> <path>"
+  local d p
+  d=$(env_dir "$1")
+  p=$(abs_path "$2") || die "no folder $2"
+  if env_folders "$d" | grep -qxF "$p"; then echo "$(tilde "$p") is already attached to $1"; return 0; fi
+  echo "$p" >> "$d/folders.txt"
+  echo "attached $(tilde "$p") to $1"
+}
+
+cmd_rm_folder() {
+  [ $# -eq 2 ] || die "usage: cenv rm-folder <env> <path>"
+  local d p
+  d=$(env_dir "$1")
+  p=$(abs_path "$2" 2>/dev/null) || { p="${2/#\~/$HOME}"; p="${p%/}"; }
+  env_folders "$d" | grep -qxF "$p" || die "$(tilde "$p") is not attached to $1"
+  grep -vxF "$p" "$d/folders.txt" > "$d/folders.txt.tmp" || true
+  mv "$d/folders.txt.tmp" "$d/folders.txt"
+  echo "detached $(tilde "$p") from $1"
+}
+
+cmd_skills() {
+  need_root
+  local s found=0
+  for s in "$SKILLS"/*; do
+    [ -f "$s/SKILL.md" ] || continue
+    found=1
+    basename "$s"
+  done
+  [ "$found" -eq 1 ] || echo "no skills yet (try: cenv import <path>)"
+}
+
+cmd_import() {
+  [ $# -ge 1 ] || die "usage: cenv import <path> [--link]"
+  need_root
+  local src name
+  src=$(abs_path "$1") || die "no folder $1"
+  [ -f "$src/SKILL.md" ] || die "$(tilde "$src") has no SKILL.md"
+  name=$(basename "$src")
+  need_name "$name"
+  [ -e "$SKILLS/$name" ] && die "skill '$name' already exists in the library"
+  if [ "${2:-}" = "--link" ]; then
+    ln -s "$src" "$SKILLS/$name"; echo "linked $name -> $(tilde "$src")"
+  else
+    cp -R "$src" "$SKILLS/$name"; echo "imported $name"
+  fi
+  check_skill "$SKILLS/$name" || true
+}
+
+cmd_add_skill() {
+  [ $# -eq 2 ] || die "usage: cenv add-skill <env> <skill>"
+  local d
+  d=$(env_dir "$1"); skill_dir "$2" >/dev/null
+  mkdir -p "$d/.claude/skills"
+  ln -sfn "$SKILLS/$2" "$d/.claude/skills/$2"
+  echo "attached $2 to $1"
+}
+
+cmd_rm_skill() {
+  [ $# -eq 2 ] || die "usage: cenv rm-skill <env> <skill>"
+  local d
+  d=$(env_dir "$1")
+  [ -L "$d/.claude/skills/$2" ] || die "'$2' is not attached to $1"
+  rm "$d/.claude/skills/$2"
+  echo "detached $2 from $1"
+}
+
+cmd_zip() {
+  [ $# -eq 1 ] || die "usage: cenv zip <skill>"
+  skill_dir "$1" >/dev/null
+  command -v zip >/dev/null 2>&1 || die "'zip' is not installed"
+  mkdir -p "$DIST"
+  rm -f "$DIST/$1.zip"
+  (cd "$SKILLS" && zip -qr "$DIST/$1.zip" "$1" -x '*.DS_Store')
+  echo "$DIST/$1.zip"
+}
+
+# Checks the frontmatter rules Claude applies to SKILL.md. Prints problems; returns 1 if any.
+check_skill() {
+  local dir="$1" name file first fm_name desc bad=0
+  name=$(basename "$dir")
+  file="$dir/SKILL.md"
+  first=$(head -n 1 "$file")
+  if [ "$first" != "---" ]; then
+    echo "  $name: SKILL.md must start with YAML frontmatter (---)"; return 1
+  fi
+  fm_name=$(awk 'NR>1 && /^---$/{exit} NR>1 && /^name:/{sub(/^name:[[:space:]]*/,""); print}' "$file")
+  desc=$(awk 'NR>1 && /^---$/{exit} NR>1 && /^description:/{sub(/^description:[[:space:]]*/,""); print}' "$file")
+  [ -n "$fm_name" ] || { echo "  $name: frontmatter has no name"; bad=1; }
+  [ -z "$fm_name" ] || valid_name "$fm_name" || { echo "  $name: name '$fm_name' must be lowercase letters, digits and '-'"; bad=1; }
+  [ -z "$fm_name" ] || [ "$fm_name" = "$name" ] || { echo "  $name: name '$fm_name' does not match its folder"; bad=1; }
+  [ -n "$desc" ] || { echo "  $name: frontmatter has no description"; bad=1; }
+  [ "${#desc}" -le 1024 ] || { echo "  $name: description is ${#desc} characters (max 1024)"; bad=1; }
+  case "$desc" in *"<"*|*">"*) echo "  $name: description must not contain angle brackets"; bad=1 ;; esac
+  return $bad
+}
+
+cmd_doctor() {
+  need_root
+  local problems=0 s d l f
+  echo "root: $(tilde "$ROOT")"
+  echo "skills:"
+  for s in "$SKILLS"/*; do
+    [ -e "$s" ] || [ -L "$s" ] || continue
+    if [ ! -f "$s/SKILL.md" ]; then echo "  $(basename "$s"): no SKILL.md"; problems=$((problems + 1)); continue; fi
+    if check_skill "$s"; then echo "  $(basename "$s"): ok"; else problems=$((problems + 1)); fi
+  done
+  echo "environments:"
+  for d in "$ENVS"/*/; do
+    [ -d "$d" ] || continue
+    local n; n=$(basename "$d")
+    for l in "$d".claude/skills/*; do
+      [ -e "$l" ] || [ -L "$l" ] || continue
+      [ -f "$l/SKILL.md" ] || { echo "  $n: broken skill link $(basename "$l")"; problems=$((problems + 1)); }
+    done
+    while IFS= read -r f; do
+      [ -d "$f" ] || { echo "  $n: missing folder $(tilde "$f")"; problems=$((problems + 1)); }
+    done < <(env_folders "$d")
+    [ -f "$d/CLAUDE.md" ] || echo "  $n: no CLAUDE.md (optional)"
+  done
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { echo "claude: '$CLAUDE_BIN' not found on PATH"; problems=$((problems + 1)); }
+  if [ "$problems" -eq 0 ]; then echo "no problems found"; else echo "$problems problem(s) found"; return 1; fi
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    show) cmd_show "$@" ;;
+    create) cmd_create "$@" ;;
+    remove|rm) cmd_remove "$@" ;;
+    activate) cmd_activate "$@" ;;
+    path) cmd_path "$@" ;;
+    edit) cmd_edit "$@" ;;
+    add-folder) cmd_add_folder "$@" ;;
+    rm-folder) cmd_rm_folder "$@" ;;
+    skills) cmd_skills "$@" ;;
+    import) cmd_import "$@" ;;
+    add-skill) cmd_add_skill "$@" ;;
+    rm-skill) cmd_rm_skill "$@" ;;
+    zip) cmd_zip "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    version|--version|-V) echo "cenv $CENV_VERSION" ;;
+    help|--help|-h) usage ;;
+    *) die "unknown command '$cmd' (see: cenv help)" ;;
+  esac
+}
+
+main "$@"
