@@ -1,56 +1,112 @@
 #!/usr/bin/env bash
 # Copyright 2026 NipunaMadhushan
 # SPDX-License-Identifier: Apache-2.0
+#
 # cenv: conda-style environments for Claude Code.
 #
 # An environment is a folder, $CENV_ROOT/envs/<name>/, holding:
-#   CLAUDE.md        instructions loaded by every session in the environment
-#   folders.txt      extra folders to attach, one absolute path per line
-#   .claude/skills/  links to skills in the shared library, $CENV_ROOT/skills/
+#   CLAUDE.md                 instructions loaded by every session in the environment
+#   folders.txt               extra folders to attach, one absolute path per line
+#   .claude/skills/<s>        links to $CENV_ROOT/skills/<s>/
+#   .claude/agents/<a>.md     links to $CENV_ROOT/agents/<a>.md
+#   .claude/commands/<c>.md   links to $CENV_ROOT/commands/<c>.md
+#   .claude/settings.json     optional per-environment settings (permissions, plugins, ...)
+#   .mcp.json                 optional per-environment MCP servers
 #
-# Claude Code loads project skills and CLAUDE.md from the folder a session starts
-# in, so starting in the env folder gives the session exactly that env's skills.
-# Works with bash 3.2 (macOS default): no associative arrays, no mapfile.
+# Claude Code loads project skills, agents, commands, settings and CLAUDE.md from the
+# folder a session starts in, so starting in the env folder gives the session exactly
+# that environment. Works with bash 3.2 (macOS default): no associative arrays, no mapfile.
 
 set -euo pipefail
 
-CENV_VERSION="0.1.1"
+CENV_VERSION="0.2.0"
 ROOT="${CENV_ROOT:-$HOME/claude-envs}"
 ENVS="$ROOT/envs"
 SKILLS="$ROOT/skills"
+AGENTS="$ROOT/agents"
+COMMANDS="$ROOT/commands"
 DIST="$ROOT/dist"
 CLAUDE_BIN="${CENV_CLAUDE_BIN:-claude}"
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+PRESETS="${CENV_DESKTOP_PRESETS:-$HOME/Library/Application Support/Claude/ccd-session-presets.json}"
+
+# ---------------------------------------------------------------- helpers
 
 die() { echo "cenv: $*" >&2; exit 1; }
 warn() { echo "cenv: $*" >&2; }
 tilde() { case "$1" in "$HOME"*) echo "~${1#"$HOME"}" ;; *) echo "$1" ;; esac; }
+# shellcheck disable=SC2088  # a literal ~ is what we are matching
+untilde() { case "$1" in "~") echo "$HOME" ;; "~/"*) echo "$HOME/${1#"~/"}" ;; *) echo "$1" ;; esac; }
 
-# Names become folder names and Claude Code skill names: keep them simple.
+# Names become folder and file names and Claude Code skill names: keep them simple.
 valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; }
 need_name() { valid_name "$1" || die "invalid name '$1' (use a-z, 0-9 and '-', max 64 chars)"; }
+need_jq() { command -v jq >/dev/null 2>&1 || die "this command needs jq (https://jqlang.org)"; }
 
-need_root() { [ -d "$ENVS" ] && [ -d "$SKILLS" ] || die "no environments root at $(tilde "$ROOT") (run: cenv init)"; }
-env_dir() { need_root; [ -d "$ENVS/$1" ] || die "no environment '$1' (see: cenv list)"; echo "$ENVS/$1"; }
-skill_dir() { need_root; [ -f "$SKILLS/$1/SKILL.md" ] || die "no skill '$1' in $(tilde "$SKILLS") (see: cenv skills)"; echo "$SKILLS/$1"; }
+need_root() {
+  [ -d "$ENVS" ] && [ -d "$SKILLS" ] || die "no environments root at $(tilde "$ROOT") (run: cenv init)"
+  mkdir -p "$AGENTS" "$COMMANDS"   # roots made by 0.1 have no agents/commands yet
+}
+env_dir() { need_root; valid_name "$1" && [ -d "$ENVS/$1" ] || die "no environment '$1' (see: cenv list)"; echo "$ENVS/$1"; }
 
 abs_path() {
-  local p="${1/#\~/$HOME}"
+  local p
+  p=$(untilde "$1")
   [ -d "$p" ] || return 1
   (cd "$p" && pwd -P)
 }
 
-# Prints the folders of an env, skipping blank lines and comments.
+# Library and env locations for each kind of item.
+lib_dir() { case "$1" in skill) echo "$SKILLS" ;; agent) echo "$AGENTS" ;; command) echo "$COMMANDS" ;; esac; }
+env_sub() { case "$1" in skill) echo ".claude/skills" ;; agent) echo ".claude/agents" ;; command) echo ".claude/commands" ;; esac; }
+item_file() { case "$1" in skill) echo "$2" ;; *) echo "$2.md" ;; esac; }   # name on disk
+lib_has() {
+  case "$1" in
+    skill) [ -f "$SKILLS/$2/SKILL.md" ] ;;
+    *) [ -f "$(lib_dir "$1")/$2.md" ] ;;
+  esac
+}
+need_item() { need_root; lib_has "$1" "$2" || die "no $1 '$2' in $(tilde "$(lib_dir "$1")") (see: cenv ${1}s)"; }
+
+# Items in the library, one name per line.
+lib_items() {
+  local d f
+  d=$(lib_dir "$1")
+  [ -d "$d" ] || return 0
+  for f in "$d"/*; do
+    case "$1" in
+      skill) [ -f "$f/SKILL.md" ] && basename "$f" ;;
+      *) case "$f" in *.md) [ -f "$f" ] && basename "$f" .md ;; esac ;;
+    esac
+  done
+  return 0
+}
+
+# Items attached to an env, one name per line (broken links included).
+env_items() {
+  local d f
+  d="$1/$(env_sub "$2")"
+  [ -d "$d" ] || return 0
+  for f in "$d"/*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case "$2" in skill) basename "$f" ;; *) basename "$f" .md ;; esac
+  done
+}
+
+# Folders of an env, skipping blank lines and comments.
 env_folders() {
   local f="$1/folders.txt"
   [ -f "$f" ] || return 0
   grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' "$f" || true
 }
 
-env_skills() {
-  local d="$1/.claude/skills" s
-  [ -d "$d" ] || return 0
-  for s in "$d"/*; do [ -e "$s" ] || [ -L "$s" ] && basename "$s"; done
+env_plugins() {
+  local s="$1/.claude/settings.json"
+  [ -f "$s" ] && command -v jq >/dev/null 2>&1 || return 0
+  jq -r '(.enabledPlugins // {}) | to_entries[] | select(.value == true) | .key' "$s" 2>/dev/null || true
 }
+
+join_lines() { tr '\n' ' ' | sed 's/ $//'; }
 
 write_env_claude_md() {
   cat > "$1/CLAUDE.md" <<EOF
@@ -58,104 +114,503 @@ write_env_claude_md() {
 
 Describe what this environment is for. Claude Code reads this file in every session started here.
 
-- Skills: see \`.claude/skills/\` (\`cenv show $2\`).
+- Skills, agents and commands: see \`.claude/\` (\`cenv show $2\`).
 - Folders: listed in \`folders.txt\`.
 EOF
 }
+
+new_env() { # new_env <name>: an empty env folder
+  local d="$ENVS/$1"
+  mkdir -p "$d/.claude/skills"
+  : > "$d/folders.txt"
+  write_env_claude_md "$d" "$1"
+}
+
+attach() { # attach <envdir> <kind> <name>
+  local sub file
+  sub="$1/$(env_sub "$2")"; file=$(item_file "$2" "$3")
+  mkdir -p "$sub"
+  ln -sfn "$(lib_dir "$2")/$file" "$sub/$file"
+}
+
+# Claude Code keeps memory and history per project folder, under a name made from
+# the path with every non-alphanumeric character replaced by '-'.
+project_store() { printf '%s/projects/%s' "$CLAUDE_HOME" "$(printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g')"; }
+
+# ---------------------------------------------------------------- secrets
+
+# Prints file:line: kind for anything that looks like a credential. Returns 1 if found.
+scan_secrets() {
+  local found=0 out kind pat
+  while IFS='|' read -r kind pat; do
+    out=$(grep -rIEn --exclude=.cenv-source -e "$pat" "$@" 2>/dev/null | cut -d: -f1,2 || true)
+    if [ -n "$out" ]; then
+      found=1
+      echo "$out" | while IFS= read -r l; do echo "  $(tilde "$l"): possible $kind"; done
+    fi
+  done <<'EOF'
+AWS access key|AKIA[0-9A-Z]{16}
+GitHub token|gh[pousr]_[A-Za-z0-9]{36,}
+GitHub token|github_pat_[A-Za-z0-9_]{40,}
+Slack token|xox[abprs]-[A-Za-z0-9-]{10,}
+private key|-----BEGIN [A-Z ]*PRIVATE KEY-----
+API key|sk-(ant-)?[A-Za-z0-9_-]{32,}
+JSON web token|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
+hard-coded secret|([Pp]assword|[Ss]ecret|[Tt]oken|[Aa][Pp][Ii][_-]?[Kk]ey)["']?[[:space:]]*[:=][[:space:]]*["'][^"'[:space:]]{8,}["']
+EOF
+  [ "$found" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- skill checks
+
+frontmatter_field() { # frontmatter_field <file> <key>
+  awk -v k="$2" 'NR==1 && $0 != "---" {exit} NR>1 && /^---$/ {exit} NR>1 && index($0, k ":") == 1 {sub("^" k ":[[:space:]]*", ""); print; exit}' "$1"
+}
+
+# The name a skill folder should get: its frontmatter name when valid, else the folder name.
+skill_default_name() { # skill_default_name <dir>
+  local n
+  n=$(frontmatter_field "$1/SKILL.md" name)
+  if valid_name "$n"; then echo "$n"; else basename "$1"; fi
+}
+
+# Makes a copied skill's frontmatter name match its new folder name.
+set_skill_name() { # set_skill_name <dir> <name>
+  local f="$1/SKILL.md" cur
+  cur=$(frontmatter_field "$f" name)
+  [ -n "$cur" ] && [ "$cur" != "$2" ] || return 0
+  awk -v n="$2" 'NR == 1 {print; next} !done && /^name:/ {print "name: " n; done = 1; next} {print}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  echo "renamed '$cur' to '$2' in its SKILL.md" >&2
+}
+
+# Checks a skill against the rules Claude applies to SKILL.md. Prints problems and
+# warnings. Returns 1 on problems; warnings are counted in WARNINGS.
+WARNINGS=0
+check_skill() {
+  local dir="$1" name file fm_name desc bad=0 link lines
+  name=$(basename "$dir"); file="$dir/SKILL.md"
+  if [ "$(head -n 1 "$file")" != "---" ]; then
+    echo "  $name: SKILL.md must start with YAML frontmatter (---)"; return 1
+  fi
+  fm_name=$(frontmatter_field "$file" name)
+  desc=$(frontmatter_field "$file" description)
+  [ -n "$fm_name" ] || { echo "  $name: frontmatter has no name"; bad=1; }
+  [ -z "$fm_name" ] || valid_name "$fm_name" || { echo "  $name: name '$fm_name' must be lowercase letters, digits and '-'"; bad=1; }
+  [ -z "$fm_name" ] || [ "$fm_name" = "$name" ] || { echo "  $name: name '$fm_name' does not match its folder"; bad=1; }
+  [ -n "$desc" ] || { echo "  $name: frontmatter has no description"; bad=1; }
+  [ "${#desc}" -le 1024 ] || { echo "  $name: description is ${#desc} characters (max 1024)"; bad=1; }
+  case "$desc" in *"<"*|*">"*) echo "  $name: description must not contain angle brackets"; bad=1 ;; esac
+  # Links from SKILL.md to files in the skill must resolve.
+  while IFS= read -r link; do
+    case "$link" in http://*|https://*|mailto:*|\#*|"") continue ;; esac
+    link="${link%%#*}"
+    [ -e "$dir/$link" ] || { echo "  $name: SKILL.md links to missing $link"; bad=1; }
+  done < <(grep -oE '\]\([^)[:space:]]+\)' "$file" | sed -E 's/^\]\((.*)\)$/\1/' || true)
+  # Warnings: things that work but tend to make a skill trigger badly or cost context.
+  if [ -n "$desc" ] && [ "${#desc}" -lt 60 ]; then
+    echo "  $name: warning: description is short (${#desc} chars); say what it covers and when to use it"; WARNINGS=$((WARNINGS + 1))
+  fi
+  lines=$(wc -l < "$file" | tr -d ' ')
+  if [ "$lines" -gt 500 ]; then
+    echo "  $name: warning: SKILL.md has $lines lines; move detail into references/"; WARNINGS=$((WARNINGS + 1))
+  fi
+  return $bad
+}
+
+check_md_item() { # agents need frontmatter with a name and description; commands don't
+  local kind="$1" file="$2" name
+  name=$(basename "$file" .md)
+  if [ "$kind" = agent ]; then
+    [ "$(head -n 1 "$file")" = "---" ] || { echo "  agent $name: must start with YAML frontmatter (---)"; return 1; }
+    [ -n "$(frontmatter_field "$file" name)" ] || { echo "  agent $name: frontmatter has no name"; return 1; }
+    [ -n "$(frontmatter_field "$file" description)" ] || { echo "  agent $name: frontmatter has no description"; return 1; }
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- git sources
+
+is_git_spec() {
+  case "$1" in https://*|http://*|ssh://*|git@*|file://*) return 0 ;; esac
+  case "$1" in *.git|*.git//*) return 0 ;; esac
+  return 1
+}
+
+# Splits "<url>[//<subpath>]" into GIT_URL and GIT_SUB.
+split_git_spec() {
+  local spec="$1" scheme="" rest
+  case "$spec" in *://*) scheme="${spec%%://*}://"; rest="${spec#*://}" ;; *) rest="$spec" ;; esac
+  case "$rest" in *//*) GIT_SUB="${rest#*//}"; rest="${rest%%//*}" ;; *) GIT_SUB="" ;; esac
+  GIT_URL="$scheme$rest"
+  GIT_SUB="${GIT_SUB%/}"
+}
+
+# Fetches <url> at <ref> (default branch when empty) into a new temp dir; sets GIT_TMP and GIT_COMMIT.
+git_fetch() {
+  local url="$1" ref="$2"
+  command -v git >/dev/null 2>&1 || die "importing from git needs git"
+  GIT_TMP=$(mktemp -d)
+  git -C "$GIT_TMP" init -q
+  git -C "$GIT_TMP" remote add origin "$url"
+  if git -C "$GIT_TMP" fetch -q --depth 1 origin "${ref:-HEAD}" 2>/dev/null; then
+    git -C "$GIT_TMP" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  else
+    # Some servers refuse a shallow fetch of a commit; fall back to a full fetch.
+    git -C "$GIT_TMP" fetch -q --tags origin '+refs/heads/*:refs/remotes/origin/*' 2>/dev/null \
+      || { rm -rf "$GIT_TMP"; die "cannot fetch $url"; }
+    git -C "$GIT_TMP" -c advice.detachedHead=false checkout -q "${ref:-origin/HEAD}" 2>/dev/null \
+      || { rm -rf "$GIT_TMP"; die "no ref '${ref:-HEAD}' in $url"; }
+  fi
+  GIT_COMMIT=$(git -C "$GIT_TMP" rev-parse HEAD)
+}
+
+source_field() { # source_field <skilldir> <key>
+  [ -f "$1/.cenv-source" ] || return 0
+  sed -n "s/^$2=//p" "$1/.cenv-source"
+}
+
+write_source() { # write_source <skilldir> <url> <path> <ref> <commit>
+  printf 'source=%s\npath=%s\nref=%s\ncommit=%s\n' "$2" "$3" "$4" "$5" > "$1/.cenv-source"
+}
+
+# Imports a skill from git into the library. Prints its name.
+import_git_skill() { # import_git_skill <spec> <ref> <name or "">
+  local spec="$1" ref="$2" name="$3" src
+  split_git_spec "$spec"
+  git_fetch "$GIT_URL" "$ref"
+  src="$GIT_TMP${GIT_SUB:+/$GIT_SUB}"
+  [ -f "$src/SKILL.md" ] || { rm -rf "$GIT_TMP"; die "no SKILL.md at ${GIT_SUB:-the repo root} in $GIT_URL"; }
+  if [ -z "$name" ]; then
+    name=$(frontmatter_field "$src/SKILL.md" name)
+    valid_name "$name" || { if [ -n "$GIT_SUB" ]; then name=$(basename "$GIT_SUB"); else name=$(basename "${GIT_URL%.git}"); fi; }
+  fi
+  valid_name "$name" || { rm -rf "$GIT_TMP"; die "invalid skill name '$name' (use --name)"; }
+  [ -e "$SKILLS/$name" ] && { rm -rf "$GIT_TMP"; die "skill '$name' already exists in the library (cenv update $name)"; }
+  cp -R "$src" "$SKILLS/$name"
+  rm -rf "$SKILLS/$name/.git"
+  set_skill_name "$SKILLS/$name" "$name"
+  write_source "$SKILLS/$name" "$GIT_URL" "$GIT_SUB" "$ref" "$GIT_COMMIT"
+  rm -rf "$GIT_TMP"
+  echo "$name"
+}
+
+# ---------------------------------------------------------------- env files (YAML subset)
+
+yaml_quote() { local s="${1//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
+
+yaml_block() { # yaml_block <key> <file>
+  echo "$1: |"
+  sed 's/^/  /; s/^  $//' "$2"
+}
+
+# Parses the subset of YAML that 'cenv export' writes into tab-separated records:
+#   S <key> <value>                    top-level scalar
+#   L <list> <index> <field> <value>   field of a list item ("value" for plain items)
+#   B <key> <line>                     line of a block scalar (key: |)
+parse_env_file() {
+  awk '
+    function unq(v) {
+      sub(/[[:space:]]+$/, "", v)
+      if (v ~ /^".*"$/) { v = substr(v, 2, length(v) - 2); gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v) }
+      return v
+    }
+    inblock {
+      if ($0 ~ /^  / || $0 ~ /^[[:space:]]*$/) { line = $0; sub(/^  /, "", line); print "B\t" bkey "\t" line; next }
+      inblock = 0
+    }
+    /^[[:space:]]*#/ { next }
+    /^[a-z_]+:[[:space:]]*\|[[:space:]]*$/ { bkey = $0; sub(/:.*/, "", bkey); inblock = 1; next }
+    /^[a-z_]+:[[:space:]]*$/ { list = $0; sub(/:.*/, "", list); idx = -1; next }
+    /^[a-z_]+:/ { k = $0; sub(/:.*/, "", k); v = $0; sub(/^[a-z_]+:[[:space:]]*/, "", v); print "S\t" k "\t" unq(v); list = ""; next }
+    /^  - / { idx++; line = $0; sub(/^  - /, "", line)
+      if (line ~ /^[a-z_]+:/) { f = line; sub(/:.*/, "", f); v = line; sub(/^[a-z_]+:[[:space:]]*/, "", v); print "L\t" list "\t" idx "\t" f "\t" unq(v) }
+      else print "L\t" list "\t" idx "\tvalue\t" unq(line)
+      next }
+    /^    [a-z_]+:/ { line = $0; sub(/^    /, "", line); f = line; sub(/:.*/, "", f); v = line; sub(/^[a-z_]+:[[:space:]]*/, "", v); print "L\t" list "\t" idx "\t" f "\t" unq(v); next }
+  ' "$1"
+}
+
+# Writes the lines of block <key> from parsed records to <file>, trimming trailing blank lines.
+write_block() { # write_block <records> <key> <file>
+  awk -F'\t' -v k="$2" '$1 == "B" && $2 == k { sub(/^B\t[^\t]*\t/, ""); lines[++n] = $0 }
+    END { while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print lines[i] }' "$1" > "$3"
+}
+
+list_field() { # list_field <records> <list> <index> <field>
+  awk -F'\t' -v l="$2" -v i="$3" -v f="$4" '$1 == "L" && $2 == l && $3 == i && $4 == f {print $5; exit}' "$1"
+}
+
+# ---------------------------------------------------------------- usage
 
 usage() {
   cat <<EOF
 cenv $CENV_VERSION: conda-style environments for Claude Code
 
-Usage: cenv <command> [args]
+Usage: cenv [command] [args]       (no command: pick an environment and start it)
 
 Environments
   init                          create the root ($(tilde "$ROOT"))
-  list                          environments with their skills and folders
+  list                          environments with their skills, agents, commands and folders
   show <env>                    one environment in detail
-  create <env> [-s skill]... [-f folder]...
-                                new environment, optionally with skills and folders
-  remove <env> [-y]             delete an environment (skills and folders are untouched)
-  activate <env> [claude args]  start Claude Code in <env>, e.g. cenv activate api --continue
-  path <env>                    print the env folder (for the desktop app)
-  edit <env>                    open the env's CLAUDE.md in \$EDITOR
+  create <env> [-s skill]... [-a agent]... [-c command]... [-f folder]...
+  create [<env>] --file env.yml create from an exported environment file
+  export <env> [-o file]        write the environment as a shareable YAML file
+  clone <env> <new>             copy an environment
+  rename <env> <new> [-y]       rename an environment and move its Claude Code history
+  remove <env> [-y]             delete an environment (library and folders are untouched)
+  activate <env> [claude args]  start Claude Code in <env> (also: cenv run <env> -p "...")
+  pick [claude args]            choose an environment (fzf if installed) and start it
+  current                       the environment for this session or folder
+  path <env>                    print the env folder
+  edit <env> [claude|settings|mcp|folders]
+                                open CLAUDE.md, .claude/settings.json, .mcp.json or folders.txt
 
 Folders
   add-folder <env> <path>       attach a folder
   rm-folder <env> <path>        detach a folder
 
-Skills
-  skills                        skills in the library
-  import <path> [--link]        copy (or link) a skill folder into the library
-  add-skill <env> <skill>       attach a library skill to an env
-  rm-skill <env> <skill>        detach a skill from an env
-  zip <skill>                   build an upload zip in $(tilde "$DIST")/
+Library (skills, agents, commands)
+  skills | agents | commands    list the library
+  import <path|git-url> [--link] [--ref ref] [--name name] [--agent|--command]
+                                add a skill folder (or an agent/command .md file); git urls
+                                take an optional //subpath, e.g. https://github.com/o/r//skills/x
+  update [<skill>...] [--ref ref]
+                                refresh skills imported from git (all when none given)
+  add-skill|add-agent|add-command <env> <name>...   attach to an env
+  rm-skill|rm-agent|rm-command <env> <name>...      detach from an env
+  add-plugin <env> <plugin@marketplace>             turn a Claude Code plugin on in an env (jq)
+  rm-plugin <env> <plugin@marketplace>
+  zip <skill> [--force]         build an upload zip for the desktop app
+
+Desktop app (experimental, macOS)
+  desktop status                compare the app's saved environments with cenv's
+  desktop sync [<env>...] [--force]
+                                write cenv's folders into the app's saved environments
 
 Other
-  doctor                        check skills, links and folders
-  version                       print the version
+  doctor                        check skills, links, folders, settings and secrets
+  version | help
 
 Environment variables
-  CENV_ROOT        root folder (default: ~/claude-envs)
-  CENV_CLAUDE_BIN  Claude Code command (default: claude)
+  CENV_ROOT              root folder (default: ~/claude-envs)
+  CENV_CLAUDE_BIN        Claude Code command (default: claude)
+  CLAUDE_CONFIG_DIR      Claude Code config folder (default: ~/.claude)
+  CENV_DESKTOP_PRESETS   the desktop app's saved environments file
 EOF
 }
 
+# ---------------------------------------------------------------- environment commands
+
 cmd_init() {
-  mkdir -p "$ENVS" "$SKILLS" "$DIST"
+  mkdir -p "$ENVS" "$SKILLS" "$AGENTS" "$COMMANDS" "$DIST"
   echo "initialised $(tilde "$ROOT")"
 }
 
 cmd_list() {
   need_root
-  local d n found=0
+  local d n found=0 kind items
   for d in "$ENVS"/*/; do
     [ -d "$d" ] || continue
-    found=1
-    n=$(basename "$d")
+    found=1; d="${d%/}"; n=$(basename "$d")
     echo "$n"
-    echo "  skills:  $(env_skills "$d" | tr '\n' ' ' | sed 's/ $//')"
-    env_folders "$d" | while IFS= read -r f; do echo "  folder:  $(tilde "$f")"; done
+    echo "  skills:   $(env_items "$d" skill | join_lines)"
+    for kind in agent command; do
+      items=$(env_items "$d" "$kind" | join_lines)
+      [ -z "$items" ] || printf '  %-9s %s\n' "${kind}s:" "$items"
+    done
+    items=$(env_plugins "$d" | join_lines)
+    [ -z "$items" ] || echo "  plugins:  $items"
+    env_folders "$d" | while IFS= read -r f; do echo "  folder:   $(tilde "$f")"; done
   done
   [ "$found" -eq 1 ] || echo "no environments yet (try: cenv create <env>)"
 }
 
 cmd_show() {
   [ $# -eq 1 ] || die "usage: cenv show <env>"
-  local d s f
+  local d kind f
   d=$(env_dir "$1")
   echo "environment: $1"
   echo "path:        $(tilde "$d")"
-  echo "skills:"
-  env_skills "$d" | while IFS= read -r s; do
-    if [ -f "$d/.claude/skills/$s/SKILL.md" ]; then echo "  $s"; else echo "  $s  (broken link)"; fi
+  for kind in skill agent command; do
+    echo "${kind}s:"
+    env_items "$d" "$kind" | while IFS= read -r i; do
+      f="$d/$(env_sub "$kind")/$(item_file "$kind" "$i")"
+      if [ ! -e "$f" ]; then echo "  $i  (broken link)"
+      elif [ "$kind" = skill ] && [ -n "$(source_field "$f" source)" ]; then
+        echo "  $i  ($(source_field "$f" source)@$(source_field "$f" commit | cut -c1-7))"
+      else echo "  $i"; fi
+    done
   done
+  echo "plugins:"
+  env_plugins "$d" | sed 's/^/  /'
   echo "folders:"
   env_folders "$d" | while IFS= read -r f; do
     if [ -d "$f" ]; then echo "  $(tilde "$f")"; else echo "  $(tilde "$f")  (missing)"; fi
   done
+  echo "files:"
+  for f in CLAUDE.md .claude/settings.json .mcp.json; do if [ -f "$d/$f" ]; then echo "  $f"; fi; done
 }
 
 cmd_create() {
-  [ $# -ge 1 ] || die "usage: cenv create <env> [-s skill]... [-f folder]..."
-  local name="$1"; shift
-  need_name "$name"; need_root
-  [ -e "$ENVS/$name" ] && die "environment '$name' already exists"
-  local skills=() folders=()
+  local name="" file="" skills=() agents=() commands=() folders=() s d
   while [ $# -gt 0 ]; do
     case "$1" in
-      -s|--skill) [ $# -ge 2 ] || die "$1 needs a value"; skill_dir "$2" >/dev/null; skills+=("$2"); shift 2 ;;
+      -s|--skill) [ $# -ge 2 ] || die "$1 needs a value"; skills+=("$2"); shift 2 ;;
+      -a|--agent) [ $# -ge 2 ] || die "$1 needs a value"; agents+=("$2"); shift 2 ;;
+      -c|--command) [ $# -ge 2 ] || die "$1 needs a value"; commands+=("$2"); shift 2 ;;
       -f|--folder) [ $# -ge 2 ] || die "$1 needs a value"; folders+=("$(abs_path "$2" || die "no folder $2")"); shift 2 ;;
-      *) die "unknown option '$1'" ;;
+      --file) [ $# -ge 2 ] || die "$1 needs a value"; file="$2"; shift 2 ;;
+      -*) die "unknown option '$1'" ;;
+      *) [ -z "$name" ] || die "unexpected argument '$1'"; name="$1"; shift ;;
     esac
   done
-  local d="$ENVS/$name" s f
-  mkdir -p "$d/.claude/skills"
-  : > "$d/folders.txt"
-  write_env_claude_md "$d" "$name"
-  for s in ${skills[@]+"${skills[@]}"}; do ln -s "$SKILLS/$s" "$d/.claude/skills/$s"; done
-  for f in ${folders[@]+"${folders[@]}"}; do echo "$f" >> "$d/folders.txt"; done
+  need_root
+  if [ -n "$file" ]; then create_from_file "$name" "$file"; return; fi
+  [ -n "$name" ] || die "usage: cenv create <env> [-s skill]... [-a agent]... [-c command]... [-f folder]..."
+  need_name "$name"
+  [ -e "$ENVS/$name" ] && die "environment '$name' already exists"
+  for s in ${skills[@]+"${skills[@]}"}; do need_item skill "$s"; done
+  for s in ${agents[@]+"${agents[@]}"}; do need_item agent "$s"; done
+  for s in ${commands[@]+"${commands[@]}"}; do need_item command "$s"; done
+  new_env "$name"
+  d="$ENVS/$name"
+  for s in ${skills[@]+"${skills[@]}"}; do attach "$d" skill "$s"; done
+  for s in ${agents[@]+"${agents[@]}"}; do attach "$d" agent "$s"; done
+  for s in ${commands[@]+"${commands[@]}"}; do attach "$d" command "$s"; done
+  for s in ${folders[@]+"${folders[@]}"}; do echo "$s" >> "$d/folders.txt"; done
   echo "created $(tilde "$d")"
+}
+
+create_from_file() { # create_from_file <name or ""> <file>
+  local file="$2" name="$1" rec kind i nm src sub ref cur folder d
+  [ -f "$file" ] || die "no file $file"
+  rec=$(mktemp); parse_env_file "$file" > "$rec"
+  [ -n "$name" ] || name=$(awk -F'\t' '$1 == "S" && $2 == "name" {print $3; exit}' "$rec")
+  [ -n "$name" ] || { rm -f "$rec"; die "the file has no name; pass one: cenv create <env> --file $file"; }
+  need_name "$name"
+  [ -e "$ENVS/$name" ] && { rm -f "$rec"; die "environment '$name' already exists"; }
+  new_env "$name"; d="$ENVS/$name"
+
+  # Skills: use the library copy, or import it from its recorded git source.
+  while IFS= read -r i; do
+    nm=$(list_field "$rec" skills "$i" name)
+    src=$(list_field "$rec" skills "$i" source)
+    sub=$(list_field "$rec" skills "$i" path)
+    ref=$(list_field "$rec" skills "$i" commit)
+    [ -n "$ref" ] || ref=$(list_field "$rec" skills "$i" ref)
+    [ -n "$nm" ] || continue
+    valid_name "$nm" || { warn "skipping invalid skill name '$nm'"; continue; }
+    if lib_has skill "$nm"; then
+      cur=$(source_field "$SKILLS/$nm" source)
+      [ -z "$src" ] || [ "$cur" = "$src" ] || warn "skill $nm: the library copy comes from ${cur:-a local folder}, the file says $src"
+    elif [ -n "$src" ]; then
+      echo "importing $nm from $src"
+      import_git_skill "$src${sub:+//$sub}" "$ref" "$nm" >/dev/null
+    else
+      warn "skill $nm is not in the library and has no source; skipped"; continue
+    fi
+    attach "$d" skill "$nm"
+  done < <(awk -F'\t' '$1 == "L" && $2 == "skills" {print $3}' "$rec" | sort -un)
+  for kind in agent command; do
+    while IFS= read -r nm; do
+      [ -n "$nm" ] || continue
+      if valid_name "$nm" && lib_has "$kind" "$nm"; then attach "$d" "$kind" "$nm"; else warn "$kind $nm is not in the library; skipped"; fi
+    done < <(awk -F'\t' -v l="${kind}s" '$1 == "L" && $2 == l && $4 == "name" {print $5}' "$rec")
+  done
+  while IFS= read -r folder; do
+    [ -n "$folder" ] || continue
+    folder=$(untilde "$folder")
+    [ -d "$folder" ] || warn "folder $(tilde "$folder") does not exist on this machine (added anyway)"
+    echo "$folder" >> "$d/folders.txt"
+  done < <(awk -F'\t' '$1 == "L" && $2 == "folders" && $4 == "value" {print $5}' "$rec")
+  if grep -q $'^B\tclaude_md\t' "$rec"; then write_block "$rec" claude_md "$d/CLAUDE.md"; fi
+  if grep -q $'^B\tsettings_json\t' "$rec"; then mkdir -p "$d/.claude"; write_block "$rec" settings_json "$d/.claude/settings.json"; fi
+  if grep -q $'^B\tmcp_json\t' "$rec"; then write_block "$rec" mcp_json "$d/.mcp.json"; fi
+  while IFS= read -r nm; do
+    [ -n "$nm" ] || continue
+    if command -v jq >/dev/null 2>&1; then set_plugin "$d" "$nm" true; else warn "plugin $nm not turned on (needs jq)"; fi
+  done < <(awk -F'\t' '$1 == "L" && $2 == "plugins" && $4 == "name" {print $5}' "$rec")
+  rm -f "$rec"
+  echo "created $(tilde "$d") from $file"
+}
+
+cmd_export() {
+  [ $# -ge 1 ] || die "usage: cenv export <env> [-o file]"
+  local d out="" name="$1"
+  d=$(env_dir "$name"); shift
+  if [ "${1:-}" = "-o" ]; then [ $# -ge 2 ] || die "-o needs a file"; out="$2"; fi
+  if [ -n "$out" ]; then write_export "$name" "$d" > "$out"; else write_export "$name" "$d"; fi
+  # An exported file is meant to be shared: check it.
+  if [ -n "$out" ]; then
+    scan_secrets "$out" >/dev/null || warn "$(tilde "$out") may contain secrets (check it before sharing)"
+    echo "wrote $(tilde "$out")" >&2
+  fi
+}
+
+write_export() { # write_export <name> <envdir>
+  local name="$1" d="$2" s src
+  echo "# cenv environment. Recreate it with: cenv create --file <this file>"
+  echo "cenv: $CENV_VERSION"
+  echo "name: $(yaml_quote "$name")"
+  echo "skills:"
+  while IFS= read -r s; do
+    echo "  - name: $(yaml_quote "$s")"
+    src="$d/.claude/skills/$s"
+    if [ -n "$(source_field "$src" source)" ]; then
+      echo "    source: $(yaml_quote "$(source_field "$src" source)")"
+      [ -z "$(source_field "$src" path)" ] || echo "    path: $(yaml_quote "$(source_field "$src" path)")"
+      [ -z "$(source_field "$src" ref)" ] || echo "    ref: $(yaml_quote "$(source_field "$src" ref)")"
+      echo "    commit: $(yaml_quote "$(source_field "$src" commit)")"
+    fi
+  done < <(env_items "$d" skill)
+  echo "agents:"; env_items "$d" agent | while IFS= read -r s; do echo "  - name: $(yaml_quote "$s")"; done
+  echo "commands:"; env_items "$d" command | while IFS= read -r s; do echo "  - name: $(yaml_quote "$s")"; done
+  echo "plugins:"; env_plugins "$d" | while IFS= read -r s; do echo "  - name: $(yaml_quote "$s")"; done
+  echo "folders:"; env_folders "$d" | while IFS= read -r s; do echo "  - $(yaml_quote "$(tilde "$s")")"; done
+  if [ -f "$d/CLAUDE.md" ]; then yaml_block claude_md "$d/CLAUDE.md"; fi
+  if [ -f "$d/.claude/settings.json" ]; then yaml_block settings_json "$d/.claude/settings.json"; fi
+  if [ -f "$d/.mcp.json" ]; then yaml_block mcp_json "$d/.mcp.json"; fi
+}
+
+retitle() { # retitle <envdir> <old> <new>: keep the CLAUDE.md heading in step with the name
+  local f="$1/CLAUDE.md"
+  [ -f "$f" ] || return 0
+  sed "1s/^# Environment: $2\$/# Environment: $3/" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+cmd_clone() {
+  [ $# -eq 2 ] || die "usage: cenv clone <env> <new>"
+  local d
+  d=$(env_dir "$1"); need_name "$2"
+  [ -e "$ENVS/$2" ] && die "environment '$2' already exists"
+  cp -RP "$d" "$ENVS/$2"
+  retitle "$ENVS/$2" "$1" "$2"
+  echo "cloned $1 to $2"
+}
+
+cmd_rename() {
+  [ $# -ge 2 ] || die "usage: cenv rename <env> <new> [-y]"
+  local d new store_old store_new answer
+  d=$(env_dir "$1"); need_name "$2"
+  [ -e "$ENVS/$2" ] && die "environment '$2' already exists"
+  new="$ENVS/$2"
+  store_old=$(project_store "$(cd "$d" && pwd -P)")
+  mv "$d" "$new"
+  store_new=$(project_store "$(cd "$new" && pwd -P)")
+  retitle "$new" "$1" "$2"
+  echo "renamed $1 to $2"
+  if [ -d "$store_old" ]; then
+    if [ "${3:-}" != "-y" ]; then
+      read -r -p "Move its Claude Code memory and history ($(tilde "$store_old"))? [Y/n] " answer
+      case "$answer" in n|N) echo "history left at $(tilde "$store_old")"; return 0 ;; esac
+    fi
+    if [ -e "$store_new" ]; then warn "$(tilde "$store_new") already exists; history not moved"
+    else mv "$store_old" "$store_new"; echo "moved history to $(tilde "$store_new")"; fi
+  fi
+  if [ -f "$PRESETS" ] && command -v jq >/dev/null 2>&1 \
+    && jq -e --arg n "$1" '[.byAccount[]?.presets[]? | select(.name == $n)] | length > 0' "$PRESETS" >/dev/null 2>&1; then
+    echo "note: a desktop environment is still named '$1'; rename it in the app, then run: cenv desktop sync $2"
+  fi
 }
 
 cmd_remove() {
@@ -172,27 +627,68 @@ cmd_remove() {
 
 cmd_activate() {
   [ $# -ge 1 ] || die "usage: cenv activate <env> [claude args]"
-  local d f args=()
-  d=$(env_dir "$1"); shift
+  local d f name="$1" args=()
+  d=$(env_dir "$name"); shift
   while IFS= read -r f; do
     if [ -d "$f" ]; then args+=(--add-dir "$f"); else warn "skipping missing folder $(tilde "$f")"; fi
   done < <(env_folders "$d")
   command -v "$CLAUDE_BIN" >/dev/null 2>&1 || die "'$CLAUDE_BIN' not found (install Claude Code or set CENV_CLAUDE_BIN)"
   cd "$d"
+  export CENV_ENV="$name"
   exec "$CLAUDE_BIN" ${args[@]+"${args[@]}"} "$@"
 }
 
-cmd_path() {
-  [ $# -eq 1 ] || die "usage: cenv path <env>"
-  env_dir "$1"
+cmd_pick() {
+  need_root
+  local names choice i n d
+  names=$(for d in "$ENVS"/*/; do if [ -d "$d" ]; then basename "$d"; fi; done)
+  [ -n "$names" ] || die "no environments yet (try: cenv create <env>)"
+  if command -v fzf >/dev/null 2>&1; then
+    choice=$(printf '%s\n' "$names" | fzf --prompt 'cenv> ' --height 40% --reverse) || exit 0
+  else
+    [ -t 0 ] || die "no terminal to pick in (use: cenv activate <env>)"
+    i=0
+    while IFS= read -r n; do i=$((i + 1)); printf '%3d) %s\n' "$i" "$n"; done <<< "$names"
+    read -r -p "environment: " choice
+    if [[ "$choice" =~ ^[0-9]+$ ]]; then choice=$(sed -n "${choice}p" <<< "$names"); fi
+  fi
+  [ -n "$choice" ] || exit 0
+  cmd_activate "$choice" "$@"
 }
 
-cmd_edit() {
-  [ $# -eq 1 ] || die "usage: cenv edit <env>"
-  local d
-  d=$(env_dir "$1")
-  "${EDITOR:-vi}" "$d/CLAUDE.md"
+cmd_current() {
+  local here d f found=0 envs_real
+  if [ -n "${CENV_ENV:-}" ] && valid_name "$CENV_ENV" && [ -d "$ENVS/$CENV_ENV" ]; then echo "$CENV_ENV"; return 0; fi
+  [ -d "$ENVS" ] || die "no environments root at $(tilde "$ROOT")"
+  here=$(pwd -P)
+  envs_real=$(cd "$ENVS" && pwd -P)
+  case "$here/" in "$envs_real"/*/*) d="${here#"$envs_real"/}"; echo "${d%%/*}"; return 0 ;; esac
+  for d in "$ENVS"/*/; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      case "$here/" in "$f"/*) echo "$(basename "$d")  (attached folder $(tilde "$f"))"; found=1; break ;; esac
+    done < <(env_folders "${d%/}")
+  done
+  [ "$found" -eq 1 ] || { echo "no environment"; return 1; }
 }
+
+cmd_path() { [ $# -eq 1 ] || die "usage: cenv path <env>"; env_dir "$1"; }
+
+cmd_edit() {
+  [ $# -ge 1 ] || die "usage: cenv edit <env> [claude|settings|mcp|folders]"
+  local d f
+  d=$(env_dir "$1")
+  case "${2:-claude}" in
+    claude) f="$d/CLAUDE.md" ;;
+    settings) f="$d/.claude/settings.json"; mkdir -p "$d/.claude"; [ -f "$f" ] || printf '{\n}\n' > "$f" ;;
+    mcp) f="$d/.mcp.json"; [ -f "$f" ] || printf '{\n  "mcpServers": {}\n}\n' > "$f" ;;
+    folders) f="$d/folders.txt" ;;
+    *) die "edit what? claude, settings, mcp or folders" ;;
+  esac
+  "${EDITOR:-vi}" "$f"
+}
+
+# ---------------------------------------------------------------- folders
 
 cmd_add_folder() {
   [ $# -eq 2 ] || die "usage: cenv add-folder <env> <path>"
@@ -208,136 +704,343 @@ cmd_rm_folder() {
   [ $# -eq 2 ] || die "usage: cenv rm-folder <env> <path>"
   local d p
   d=$(env_dir "$1")
-  p=$(abs_path "$2" 2>/dev/null) || { p="${2/#\~/$HOME}"; p="${p%/}"; }
+  p=$(abs_path "$2" 2>/dev/null) || { p=$(untilde "$2"); p="${p%/}"; }
   env_folders "$d" | grep -qxF "$p" || die "$(tilde "$p") is not attached to $1"
   grep -vxF "$p" "$d/folders.txt" > "$d/folders.txt.tmp" || true
   mv "$d/folders.txt.tmp" "$d/folders.txt"
   echo "detached $(tilde "$p") from $1"
 }
 
-cmd_skills() {
+# ---------------------------------------------------------------- library
+
+cmd_list_lib() { # cmd_list_lib <kind>
   need_root
-  local s found=0
-  for s in "$SKILLS"/*; do
-    [ -f "$s/SKILL.md" ] || continue
-    found=1
-    basename "$s"
-  done
-  [ "$found" -eq 1 ] || echo "no skills yet (try: cenv import <path>)"
+  local items
+  items=$(lib_items "$1")
+  if [ -z "$items" ]; then echo "no ${1}s yet (try: cenv import <path>)"; return 0; fi
+  while IFS= read -r s; do
+    if [ "$1" = skill ] && [ -n "$(source_field "$SKILLS/$s" source)" ]; then
+      echo "$s  ($(source_field "$SKILLS/$s" source)@$(source_field "$SKILLS/$s" commit | cut -c1-7))"
+    else
+      echo "$s"
+    fi
+  done <<< "$items"
 }
 
 cmd_import() {
-  [ $# -ge 1 ] || die "usage: cenv import <path> [--link]"
+  [ $# -ge 1 ] || die "usage: cenv import <path|git-url> [--link] [--ref ref] [--name name] [--agent|--command]"
+  local spec="$1" link=0 ref="" name="" kind=skill src dest
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --link) link=1; shift ;;
+      --ref) [ $# -ge 2 ] || die "--ref needs a value"; ref="$2"; shift 2 ;;
+      --name) [ $# -ge 2 ] || die "--name needs a value"; name="$2"; shift 2 ;;
+      --agent) kind=agent; shift ;;
+      --command) kind="command"; shift ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
   need_root
-  local src name
-  src=$(abs_path "$1") || die "no folder $1"
-  [ -f "$src/SKILL.md" ] || die "$(tilde "$src") has no SKILL.md"
-  name=$(basename "$src")
-  need_name "$name"
-  [ -e "$SKILLS/$name" ] && die "skill '$name' already exists in the library"
-  if [ "${2:-}" = "--link" ]; then
-    ln -s "$src" "$SKILLS/$name"; echo "linked $name -> $(tilde "$src")"
+  [ -z "$name" ] || need_name "$name"
+  if [ "$kind" != skill ]; then
+    src=$(untilde "$spec")
+    [ -f "$src" ] || die "no file $spec"
+    case "$src" in *.md) ;; *) die "an $kind must be a .md file" ;; esac
+    [ -n "$name" ] || name=$(basename "$src" .md)
+    need_name "$name"
+    dest="$(lib_dir "$kind")/$name.md"
+    [ -e "$dest" ] && die "$kind '$name' already exists in the library"
+    if [ "$link" -eq 1 ]; then ln -s "$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")" "$dest"; else cp "$src" "$dest"; fi
+    check_md_item "$kind" "$dest" || true
+    echo "imported $kind $name"
+    return 0
+  fi
+  if [ -d "$(untilde "$spec")" ]; then
+    src=$(abs_path "$spec")
+    [ -f "$src/SKILL.md" ] || die "$(tilde "$src") has no SKILL.md"
+    [ -n "$name" ] || name=$(skill_default_name "$src")
+    need_name "$name"
+    [ -e "$SKILLS/$name" ] && die "skill '$name' already exists in the library"
+    if [ "$link" -eq 1 ]; then
+      [ "$name" = "$(skill_default_name "$src")" ] || die "a linked skill keeps its own name ($(skill_default_name "$src")); copy it to rename it"
+      ln -s "$src" "$SKILLS/$name"; echo "linked $name -> $(tilde "$src")"
+    else
+      cp -R "$src" "$SKILLS/$name"; set_skill_name "$SKILLS/$name" "$name"; echo "imported $name"
+    fi
+  elif is_git_spec "$spec"; then
+    [ "$link" -eq 0 ] || die "--link works only for local folders"
+    name=$(import_git_skill "$spec" "$ref" "$name")
+    echo "imported $name from $(source_field "$SKILLS/$name" source)@$(source_field "$SKILLS/$name" commit | cut -c1-7)"
   else
-    cp -R "$src" "$SKILLS/$name"; echo "imported $name"
+    die "no folder or git url: $spec"
   fi
   check_skill "$SKILLS/$name" || true
 }
 
-cmd_add_skill() {
-  [ $# -eq 2 ] || die "usage: cenv add-skill <env> <skill>"
-  local d
-  d=$(env_dir "$1"); skill_dir "$2" >/dev/null
-  mkdir -p "$d/.claude/skills"
-  ln -sfn "$SKILLS/$2" "$d/.claude/skills/$2"
-  echo "attached $2 to $1"
+cmd_update() {
+  need_root
+  local names=() ref="" s src url sub cur pinned new
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ref) [ $# -ge 2 ] || die "--ref needs a value"; ref="$2"; shift 2 ;;
+      -*) die "unknown option '$1'" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+  if [ ${#names[@]} -eq 0 ]; then
+    [ -z "$ref" ] || die "--ref needs a skill name"
+    while IFS= read -r s; do
+      if [ -n "$s" ] && [ -n "$(source_field "$SKILLS/$s" source)" ]; then names+=("$s"); fi
+    done < <(lib_items skill)
+    [ ${#names[@]} -gt 0 ] || { echo "no skills from git to update"; return 0; }
+  fi
+  for s in "${names[@]}"; do
+    need_item skill "$s"
+    src="$SKILLS/$s"
+    url=$(source_field "$src" source)
+    [ -n "$url" ] || { warn "$s was not imported from git; skipped"; continue; }
+    sub=$(source_field "$src" path)
+    cur=$(source_field "$src" commit)
+    pinned=${ref:-$(source_field "$src" ref)}
+    if [ -z "$ref" ] && [[ "$pinned" =~ ^[0-9a-f]{40}$ ]]; then echo "$s: pinned to ${pinned:0:7}; use --ref to move it"; continue; fi
+    git_fetch "$url" "$pinned"
+    new="$GIT_TMP${sub:+/$sub}"
+    [ -f "$new/SKILL.md" ] || { rm -rf "$GIT_TMP"; warn "$s: no SKILL.md at ${sub:-the repo root} any more; kept the current copy"; continue; }
+    if [ "$GIT_COMMIT" = "$cur" ]; then
+      write_source "$src" "$url" "$sub" "$pinned" "$cur"
+      echo "$s: up to date (${cur:0:7})"; rm -rf "$GIT_TMP"; continue
+    fi
+    # Swap in place so env links, which point at the library path, keep working.
+    rm -rf "$SKILLS/.$s.new" "$SKILLS/.$s.old"
+    cp -R "$new" "$SKILLS/.$s.new"; rm -rf "$SKILLS/.$s.new/.git"
+    set_skill_name "$SKILLS/.$s.new" "$s" 2>/dev/null
+    write_source "$SKILLS/.$s.new" "$url" "$sub" "$pinned" "$GIT_COMMIT"
+    mv "$src" "$SKILLS/.$s.old" && mv "$SKILLS/.$s.new" "$src" && rm -rf "$SKILLS/.$s.old"
+    rm -rf "$GIT_TMP"
+    echo "$s: ${cur:0:7} -> ${GIT_COMMIT:0:7}"
+  done
 }
 
-cmd_rm_skill() {
-  [ $# -eq 2 ] || die "usage: cenv rm-skill <env> <skill>"
+cmd_attach() { # cmd_attach <kind> <env> <name>...
+  local kind="$1"; shift
+  [ $# -ge 2 ] || die "usage: cenv add-$kind <env> <name>..."
+  local d n
+  d=$(env_dir "$1"); shift
+  for n in "$@"; do need_item "$kind" "$n"; done
+  for n in "$@"; do attach "$d" "$kind" "$n"; echo "attached $kind $n"; done
+}
+
+cmd_detach() { # cmd_detach <kind> <env> <name>...
+  local kind="$1"; shift
+  [ $# -ge 2 ] || die "usage: cenv rm-$kind <env> <name>..."
+  local d n f env="$1"
+  d=$(env_dir "$env"); shift
+  for n in "$@"; do
+    f="$d/$(env_sub "$kind")/$(item_file "$kind" "$n")"
+    [ -L "$f" ] || die "$kind '$n' is not attached to $env"
+    rm "$f"; echo "detached $kind $n"
+  done
+}
+
+set_plugin() { # set_plugin <envdir> <plugin> <true|delete>
+  local s="$1/.claude/settings.json" tmp
+  need_jq; mkdir -p "$1/.claude"
+  [ -f "$s" ] || printf '{}\n' > "$s"
+  jq empty "$s" 2>/dev/null || die "$(tilde "$s") is not valid JSON"
+  tmp=$(mktemp)
+  if [ "$3" = delete ]; then
+    jq --arg p "$2" 'if .enabledPlugins then .enabledPlugins |= del(.[$p]) else . end' "$s" > "$tmp"
+  else
+    jq --arg p "$2" '.enabledPlugins[$p] = true' "$s" > "$tmp"
+  fi
+  mv "$tmp" "$s"
+}
+
+cmd_plugin() { # cmd_plugin <add|rm> <env> <plugin>
+  local action="$1"; shift
+  [ $# -eq 2 ] || die "usage: cenv $action-plugin <env> <plugin@marketplace>"
   local d
   d=$(env_dir "$1")
-  [ -L "$d/.claude/skills/$2" ] || die "'$2' is not attached to $1"
-  rm "$d/.claude/skills/$2"
-  echo "detached $2 from $1"
+  if [ "$action" = add ]; then set_plugin "$d" "$2" true; echo "turned on $2 in $1"
+  else set_plugin "$d" "$2" delete; echo "removed $2 from $1"; fi
 }
 
 cmd_zip() {
-  [ $# -eq 1 ] || die "usage: cenv zip <skill>"
-  skill_dir "$1" >/dev/null
+  [ $# -ge 1 ] || die "usage: cenv zip <skill> [--force]"
+  need_item skill "$1"
   command -v zip >/dev/null 2>&1 || die "'zip' is not installed"
+  if ! scan_secrets "$SKILLS/$1/" && [ "${2:-}" != "--force" ]; then
+    die "$1 may contain secrets (see above); fix them or pass --force"
+  fi
   mkdir -p "$DIST"
   rm -f "$DIST/$1.zip"
-  (cd "$SKILLS" && zip -qr "$DIST/$1.zip" "$1" -x '*.DS_Store')
+  (cd "$SKILLS" && zip -qr "$DIST/$1.zip" "$1/" -x '*.DS_Store' '*/.cenv-source')
   echo "$DIST/$1.zip"
 }
 
-# Checks the frontmatter rules Claude applies to SKILL.md. Prints problems; returns 1 if any.
-check_skill() {
-  local dir="$1" name file first fm_name desc bad=0
-  name=$(basename "$dir")
-  file="$dir/SKILL.md"
-  first=$(head -n 1 "$file")
-  if [ "$first" != "---" ]; then
-    echo "  $name: SKILL.md must start with YAML frontmatter (---)"; return 1
-  fi
-  fm_name=$(awk 'NR>1 && /^---$/{exit} NR>1 && /^name:/{sub(/^name:[[:space:]]*/,""); print}' "$file")
-  desc=$(awk 'NR>1 && /^---$/{exit} NR>1 && /^description:/{sub(/^description:[[:space:]]*/,""); print}' "$file")
-  [ -n "$fm_name" ] || { echo "  $name: frontmatter has no name"; bad=1; }
-  [ -z "$fm_name" ] || valid_name "$fm_name" || { echo "  $name: name '$fm_name' must be lowercase letters, digits and '-'"; bad=1; }
-  [ -z "$fm_name" ] || [ "$fm_name" = "$name" ] || { echo "  $name: name '$fm_name' does not match its folder"; bad=1; }
-  [ -n "$desc" ] || { echo "  $name: frontmatter has no description"; bad=1; }
-  [ "${#desc}" -le 1024 ] || { echo "  $name: description is ${#desc} characters (max 1024)"; bad=1; }
-  case "$desc" in *"<"*|*">"*) echo "  $name: description must not contain angle brackets"; bad=1 ;; esac
-  return $bad
-}
+# ---------------------------------------------------------------- doctor
 
 cmd_doctor() {
   need_root
-  local problems=0 s d l f
+  local problems=0 s d l f n kind
+  WARNINGS=0
   echo "root: $(tilde "$ROOT")"
   echo "skills:"
   for s in "$SKILLS"/*; do
     [ -e "$s" ] || [ -L "$s" ] || continue
-    if [ ! -f "$s/SKILL.md" ]; then echo "  $(basename "$s"): no SKILL.md"; problems=$((problems + 1)); continue; fi
-    if check_skill "$s"; then echo "  $(basename "$s"): ok"; else problems=$((problems + 1)); fi
+    n=$(basename "$s")
+    if [ ! -f "$s/SKILL.md" ]; then echo "  $n: no SKILL.md"; problems=$((problems + 1)); continue; fi
+    if check_skill "$s"; then echo "  $n: ok"; else problems=$((problems + 1)); fi
+    if [ -d "$CLAUDE_HOME/skills/$n" ]; then
+      echo "  $n: warning: also installed in $(tilde "$CLAUDE_HOME/skills"), so it loads in every session"; WARNINGS=$((WARNINGS + 1))
+    fi
+  done
+  for kind in agent command; do
+    for f in "$(lib_dir "$kind")"/*.md; do
+      [ -e "$f" ] || continue
+      check_md_item "$kind" "$f" || problems=$((problems + 1))
+    done
   done
   echo "environments:"
   for d in "$ENVS"/*/; do
     [ -d "$d" ] || continue
-    local n; n=$(basename "$d")
-    for l in "$d".claude/skills/*; do
-      [ -e "$l" ] || [ -L "$l" ] || continue
-      [ -f "$l/SKILL.md" ] || { echo "  $n: broken skill link $(basename "$l")"; problems=$((problems + 1)); }
+    d="${d%/}"; n=$(basename "$d")
+    for kind in skill agent command; do
+      for l in "$d/$(env_sub "$kind")"/*; do
+        [ -e "$l" ] || [ -L "$l" ] || continue
+        [ -e "$l" ] || { echo "  $n: broken $kind link $(basename "$l")"; problems=$((problems + 1)); }
+      done
     done
     while IFS= read -r f; do
       [ -d "$f" ] || { echo "  $n: missing folder $(tilde "$f")"; problems=$((problems + 1)); }
     done < <(env_folders "$d")
-    [ -f "$d/CLAUDE.md" ] || echo "  $n: no CLAUDE.md (optional)"
+    for f in .claude/settings.json .mcp.json; do
+      [ -f "$d/$f" ] || continue
+      if command -v jq >/dev/null 2>&1 && ! jq empty "$d/$f" 2>/dev/null; then
+        echo "  $n: $f is not valid JSON"; problems=$((problems + 1))
+      fi
+    done
+    [ -f "$d/CLAUDE.md" ] || { echo "  $n: warning: no CLAUDE.md"; WARNINGS=$((WARNINGS + 1)); }
   done
+  echo "secrets:"
+  if scan_secrets "$SKILLS/" "$AGENTS/" "$COMMANDS/" "$ENVS/"; then echo "  none found"; else problems=$((problems + 1)); fi
   command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { echo "claude: '$CLAUDE_BIN' not found on PATH"; problems=$((problems + 1)); }
-  if [ "$problems" -eq 0 ]; then echo "no problems found"; else echo "$problems problem(s) found"; return 1; fi
+  echo "note: skills uploaded to your Claude account are not visible here; they load in every environment."
+  if [ "$problems" -eq 0 ]; then echo "no problems found ($WARNINGS warning(s))"; else echo "$problems problem(s), $WARNINGS warning(s)"; return 1; fi
 }
 
+# ---------------------------------------------------------------- desktop app (experimental)
+
+desktop_running() {
+  case "${CENV_TEST_DESKTOP_RUNNING:-}" in 1) return 0 ;; 0) return 1 ;; esac   # test hook
+  command -v pgrep >/dev/null 2>&1 && pgrep -x Claude >/dev/null 2>&1
+}
+
+cmd_desktop() {
+  local sub="${1:-status}"; [ $# -gt 0 ] && shift
+  need_jq; need_root
+  [ -f "$PRESETS" ] || die "no desktop presets file at $(tilde "$PRESETS") (save an environment in the app first, or set CENV_DESKTOP_PRESETS)"
+  case "$sub" in
+    status) desktop_status ;;
+    sync) desktop_sync "$@" ;;
+    *) die "usage: cenv desktop status | sync [<env>...] [--force]" ;;
+  esac
+}
+
+desktop_status() {
+  local d n want have
+  for d in "$ENVS"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; n=$(basename "$d")
+    want=$(printf '%s\n' "$d"; env_folders "$d")
+    have=$(jq -r --arg n "$n" '[.byAccount[]?.presets[]? | select(.name == $n)][0] // empty | [.target.cwd] + (.target.additionalFolders // []) | .[]' "$PRESETS")
+    if [ -z "$have" ]; then echo "$n: not in the desktop app"
+    elif [ "$want" = "$have" ]; then echo "$n: in sync"
+    else echo "$n: differs (run: cenv desktop sync $n)"; fi
+  done
+}
+
+desktop_sync() {
+  local force=0 names=() n d folders accounts backup tmp now id
+  while [ $# -gt 0 ]; do
+    case "$1" in --force) force=1; shift ;; -*) die "unknown option '$1'" ;; *) names+=("$1"); shift ;; esac
+  done
+  if desktop_running && [ "$force" -eq 0 ]; then
+    die "quit the Claude desktop app first (it may overwrite the file), or pass --force"
+  fi
+  if [ ${#names[@]} -eq 0 ]; then
+    for d in "$ENVS"/*/; do if [ -d "$d" ]; then names+=("$(basename "$d")"); fi; done
+  fi
+  [ ${#names[@]} -gt 0 ] || die "no environments to sync"
+  for n in "${names[@]}"; do env_dir "$n" >/dev/null; done
+  accounts=$(jq -r '(.byAccount // {}) | keys | length' "$PRESETS")
+  backup="$PRESETS.cenv-backup-$(date +%Y%m%d%H%M%S)"
+  cp -p "$PRESETS" "$backup"
+  for n in "${names[@]}"; do
+    d="$ENVS/$n"
+    folders=$(env_folders "$d" | jq -R . | jq -s .)
+    tmp=$(mktemp)
+    if jq -e --arg n "$n" '[.byAccount[]?.presets[]? | select(.name == $n)] | length > 0' "$PRESETS" >/dev/null; then
+      jq --arg n "$n" --arg cwd "$d" --argjson f "$folders" \
+        '.byAccount |= map_values(.presets |= map(if .name == $n then .target.kind = "local" | .target.cwd = $cwd | .target.additionalFolders = $f else . end))' \
+        "$PRESETS" > "$tmp" && mv "$tmp" "$PRESETS"
+      echo "$n: updated"
+    elif [ "$accounts" -eq 1 ]; then
+      now=$(($(date +%s) * 1000))
+      id=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]')
+      [ -n "$id" ] || { rm -f "$tmp"; die "uuidgen is needed to add a desktop environment"; }
+      jq --arg n "$n" --arg cwd "$d" --argjson f "$folders" --arg id "$id" --argjson now "$now" \
+        '.byAccount |= map_values(.presets += [{id: $id, name: $n, createdAt: $now, lastUsedAt: $now, settings: {worktree: false}, target: {kind: "local", cwd: $cwd, additionalFolders: $f}}])' \
+        "$PRESETS" > "$tmp" && mv "$tmp" "$PRESETS"
+      echo "$n: added"
+    else
+      rm -f "$tmp"; warn "$n: not in the app and there are several accounts; create it in the app once, then sync"
+    fi
+  done
+  echo "backup: $(tilde "$backup"). Restart the desktop app to see the changes."
+}
+
+# ---------------------------------------------------------------- main
+
 main() {
-  local cmd="${1:-help}"
-  [ $# -gt 0 ] && shift
+  if [ $# -eq 0 ]; then
+    if [ -t 0 ] && [ -t 1 ] && [ -d "$ENVS" ]; then cmd_pick; else usage; fi
+    return
+  fi
+  local cmd="$1"; shift
   case "$cmd" in
     init) cmd_init "$@" ;;
     list|ls) cmd_list "$@" ;;
     show) cmd_show "$@" ;;
     create) cmd_create "$@" ;;
+    export) cmd_export "$@" ;;
+    clone) cmd_clone "$@" ;;
+    rename) cmd_rename "$@" ;;
     remove|rm) cmd_remove "$@" ;;
-    activate) cmd_activate "$@" ;;
+    activate|run) cmd_activate "$@" ;;
+    pick) cmd_pick "$@" ;;
+    current) cmd_current "$@" ;;
     path) cmd_path "$@" ;;
     edit) cmd_edit "$@" ;;
     add-folder) cmd_add_folder "$@" ;;
     rm-folder) cmd_rm_folder "$@" ;;
-    skills) cmd_skills "$@" ;;
+    skills) cmd_list_lib skill ;;
+    agents) cmd_list_lib agent ;;
+    commands) cmd_list_lib command ;;
     import) cmd_import "$@" ;;
-    add-skill) cmd_add_skill "$@" ;;
-    rm-skill) cmd_rm_skill "$@" ;;
+    update) cmd_update "$@" ;;
+    add-skill) cmd_attach skill "$@" ;;
+    add-agent) cmd_attach agent "$@" ;;
+    add-command) cmd_attach command "$@" ;;
+    rm-skill) cmd_detach skill "$@" ;;
+    rm-agent) cmd_detach agent "$@" ;;
+    rm-command) cmd_detach command "$@" ;;
+    add-plugin) cmd_plugin add "$@" ;;
+    rm-plugin) cmd_plugin rm "$@" ;;
     zip) cmd_zip "$@" ;;
     doctor) cmd_doctor "$@" ;;
+    desktop) cmd_desktop "$@" ;;
     version|--version|-V) echo "cenv $CENV_VERSION" ;;
     help|--help|-h) usage ;;
     *) die "unknown command '$cmd' (see: cenv help)" ;;

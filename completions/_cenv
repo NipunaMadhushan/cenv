@@ -1,0 +1,85 @@
+#compdef cenv
+# Copyright 2026 NipunaMadhushan
+# SPDX-License-Identifier: Apache-2.0
+# Zsh completion for cenv. Put this file in a folder on your $fpath (Homebrew does this).
+
+_cenv_names() {
+  local root="${CENV_ROOT:-$HOME/claude-envs}"
+  local -a names
+  case "$1" in
+    envs) names=("$root"/envs/*(N/:t)) ;;
+    skills) names=("$root"/skills/*/SKILL.md(N:h:t)) ;;
+    agents) names=("$root"/agents/*.md(N:t:r)) ;;
+    commands) names=("$root"/commands/*.md(N:t:r)) ;;
+  esac
+  compadd -a names
+}
+
+_cenv() {
+  local -a commands
+  commands=(
+    'init:create the root folder'
+    'list:environments with their skills and folders'
+    'show:one environment in detail'
+    'create:new environment'
+    'export:write an environment as a YAML file'
+    'clone:copy an environment'
+    'rename:rename an environment and move its history'
+    'remove:delete an environment'
+    'activate:start Claude Code in an environment'
+    'run:start Claude Code in an environment'
+    'pick:choose an environment and start it'
+    'current:the environment for this session or folder'
+    'path:print the env folder'
+    'edit:open CLAUDE.md, settings, mcp or folders'
+    'add-folder:attach a folder'
+    'rm-folder:detach a folder'
+    'skills:skills in the library'
+    'agents:agents in the library'
+    'commands:commands in the library'
+    'import:add a skill, agent or command to the library'
+    'update:refresh skills imported from git'
+    'add-skill:attach skills'
+    'rm-skill:detach skills'
+    'add-agent:attach agents'
+    'rm-agent:detach agents'
+    'add-command:attach commands'
+    'rm-command:detach commands'
+    'add-plugin:turn a plugin on in an environment'
+    'rm-plugin:remove a plugin from an environment'
+    'zip:build an upload zip for the desktop app'
+    'doctor:check skills, links, folders and secrets'
+    'desktop:sync with the desktop app (experimental)'
+    'version:print the version'
+    'help:show help'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  local cmd="${words[2]}"
+  case "${words[CURRENT-1]}" in
+    -s|--skill) _cenv_names skills; return ;;
+    -a|--agent) _cenv_names agents; return ;;
+    -c|--command) _cenv_names commands; return ;;
+    -f|--folder) _files -/; return ;;
+    --file|-o) _files; return ;;
+  esac
+  case "$cmd" in
+    show|export|clone|rename|remove|activate|run|path|edit|add-folder|rm-folder|add-skill|rm-skill|add-agent|rm-agent|add-command|rm-command|add-plugin|rm-plugin)
+      if (( CURRENT == 3 )); then _cenv_names envs; return; fi
+      case "$cmd" in
+        add-skill|rm-skill) _cenv_names skills ;;
+        add-agent|rm-agent) _cenv_names agents ;;
+        add-command|rm-command) _cenv_names commands ;;
+        add-folder|rm-folder) _files -/ ;;
+        edit) compadd claude settings mcp folders ;;
+      esac ;;
+    zip|update) _cenv_names skills ;;
+    import) _files ;;
+    desktop)
+      if (( CURRENT == 3 )); then compadd status sync; else _cenv_names envs; compadd -- --force; fi ;;
+  esac
+}
+
+_cenv "$@"

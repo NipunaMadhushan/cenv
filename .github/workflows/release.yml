@@ -34,15 +34,22 @@ jobs:
       - name: Test
         run: |
           shellcheck bin/cenv tests/run.sh install.sh
+          shellcheck -s bash completions/cenv.bash
           /bin/bash tests/run.sh
 
       - name: Release notes from CHANGELOG.md
         run: |
           v="${GITHUB_REF_NAME#v}"
+          # The section for this version, without leading or trailing blank lines.
           awk -v v="$v" '
             $0 ~ "^## " v "( |$)" { on = 1; next }
             on && /^## / { exit }
-            on { print }
+            on { lines[++n] = $0 }
+            END {
+              s = 1; while (s <= n && lines[s] ~ /^[[:space:]]*$/) s++
+              while (n >= s && lines[n] ~ /^[[:space:]]*$/) n--
+              for (i = s; i <= n; i++) print lines[i]
+            }
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "::error::no CHANGELOG.md section for $v"; exit 1; }
           { echo; echo "Install: \`brew install nipunamadhushan/tap/cenv\`, then \`cenv init\`."; } >> notes.md

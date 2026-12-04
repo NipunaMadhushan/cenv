@@ -1,3 +1,5 @@
+# Copyright 2026 NipunaMadhushan
+# SPDX-License-Identifier: Apache-2.0
 name: CI
 
 on:
@@ -11,13 +13,19 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install zsh and fish (to check their completions)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q zsh fish
       - name: ShellCheck
         if: runner.os == 'Linux'
-        run: shellcheck bin/cenv tests/run.sh install.sh
-      - name: Tests
+        run: |
+          shellcheck bin/cenv tests/run.sh install.sh
+          shellcheck -s bash completions/cenv.bash
+      - name: Tests (macOS runs them with its bash 3.2)
         run: /bin/bash tests/run.sh

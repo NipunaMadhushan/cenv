@@ -1,0 +1,29 @@
+# cenv environment. Recreate it with: cenv create --file examples/envs/backend.yml
+#
+# An example of what `cenv export` writes. Before using it, import the agent and
+# command it names (cenv import <file> --agent / --command) and change the folders.
+cenv: 0.2.0
+name: "backend"
+skills:
+  - name: "example-skill"
+agents:
+  - name: "code-reviewer"
+commands:
+  - name: "release-notes"
+plugins:
+folders:
+  - "~/code/api"
+  - "~/code/infra"
+claude_md: |
+  # Environment: backend
+
+  The API service and its infrastructure.
+
+  - Run the API's tests before proposing a change.
+  - Infrastructure changes go through a pull request, never straight to a cluster.
+settings_json: |
+  {
+    "permissions": {
+      "deny": ["Bash(kubectl delete:*)", "Bash(terraform apply:*)"]
+    }
+  }
