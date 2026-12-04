@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-CENV_VERSION="0.1.0"
+CENV_VERSION="0.1.1"
 ROOT="${CENV_ROOT:-$HOME/claude-envs}"
 ENVS="$ROOT/envs"
 SKILLS="$ROOT/skills"

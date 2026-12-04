@@ -46,7 +46,7 @@ make_skill() { # make_skill <dir> <name> <description>
 }
 
 expect "help prints usage" "Usage: cenv" "$CENV" help
-expect "version" "cenv 0.1.0" "$CENV" version
+expect "version" "cenv 0.1.1" "$CENV" version
 expect_fail "list before init fails" "$CENV" list
 expect "init" "initialised" "$CENV" init
 expect "list with no envs" "no environments yet" "$CENV" list
